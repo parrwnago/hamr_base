@@ -45,7 +45,8 @@ class HamrControlNode(Node):
         ### - - HAMR Config params (m) - - ###
         default_hamr_config = {"r_wheel": 0.0762,
                                "a_wheel": 0.149556,
-                               "b_wheel": -0.19682,
+                               "b_wheel": 0.19682,
+                               "base_yaw_offset": 0.0,
                                "simulating": True,
                                "mode": "auto"} # "auto" or "manual"
         for a, b in default_hamr_config.items():
@@ -54,6 +55,7 @@ class HamrControlNode(Node):
             "r_wheel": self.get_parameter("r_wheel").value,
             "a_wheel": self.get_parameter("a_wheel").value,
             "b_wheel": self.get_parameter("b_wheel").value,
+            "base_yaw_offset": self.get_parameter("base_yaw_offset").value,
             "simulating": self.get_parameter("simulating").value,
             "mode": self.get_parameter("mode").value,
         }
@@ -87,6 +89,7 @@ class HamrControlNode(Node):
         self.declare_parameter("control_rate_hz", 100.0)
         self.declare_parameter("d_alpha", 0.4)
         self.declare_parameter("decouple_turret_yaw", False)
+        self.declare_parameter("base_only_heading_kp", 1.5)
 
         self.add_post_set_parameters_callback(self.parameters_callback)
 
@@ -113,6 +116,7 @@ class HamrControlNode(Node):
         # Control Rate
         self.control_rate_hz = self.get_parameter("control_rate_hz").value
         self.decouple_turret_yaw = bool(self.get_parameter("decouple_turret_yaw").value)
+        self.base_only_heading_kp = float(self.get_parameter("base_only_heading_kp").value)
         if self.decouple_turret_yaw:
             self.get_logger().warn("DEBUG: turret yaw is decoupled; publishing zero turret velocity.")
         self.last_control_time = self.get_clock().now()
@@ -155,7 +159,7 @@ class HamrControlNode(Node):
         self.threshold_yaw = 0.1 # 5.7 deg
 
         ## - - Velocity Limits (Magnitude) - - ##
-        self.xy_dot_limit = 0.41
+        self.xy_dot_limit = 0.8
         self.yaw_dot_limit = 2.0
 
         self.use_diff_drive = False  # True: ignore turret & holonomic offset
@@ -179,7 +183,9 @@ class HamrControlNode(Node):
             err_y = self.reference_.y - self.pose_base_.pose.position.y
 
             yaw_des = self.reference_.yaw # desired yaw for the turret wrt to world frame (used for error)
-            yaw_base_w = quat_to_yaw(self.pose_base_.pose.orientation) # base orientation wrt to world frame (used for error)
+            yaw_base_w = quat_to_yaw(self.pose_base_.pose.orientation) # raw Vicon base orientation wrt to world frame
+            yaw_base_kinematic_w = wrap_angle(
+                yaw_base_w + self.hamr_config["base_yaw_offset"])
             
             if self.decouple_turret_yaw:
                 yaw_turret_w = yaw_des
@@ -190,7 +196,7 @@ class HamrControlNode(Node):
                 yaw_turret_w = wrap_angle(quat_to_yaw(self.turret_to_world_orientation_))
             err_yaw = wrap_angle(yaw_des - yaw_turret_w)
 
-            return err_x, err_y, err_yaw, yaw_base_w # yaw_base_w passed to jacobian later
+            return err_x, err_y, err_yaw, yaw_base_kinematic_w # yaw passed to jacobian later
         
         err_x, err_y, err_yaw, yaw_base_w = compute_errors()
         
@@ -278,7 +284,9 @@ class HamrControlNode(Node):
 
     def manual_mode_callback(self, msg: Twist):
         ''' Manual Mode - directly compute joint commands from terminal inputs '''
-        yaw_base_w = quat_to_yaw(self.pose_base_.pose.orientation)
+        yaw_base_w = wrap_angle(
+            quat_to_yaw(self.pose_base_.pose.orientation) +
+            self.hamr_config["base_yaw_offset"])
         self.publish_joint_cmd(np.array([msg.linear.x, msg.linear.y, msg.angular.z]), yaw_base_w)
 
     def publish_live_gains(self, P_x, D_x, I_x, 
@@ -374,9 +382,44 @@ class HamrControlNode(Node):
 
         return np.linalg.solve(J, desired_velocity) # will return angular vels for joints
 
+
+    def compute_base_only_velocities(self, desired_velocity, yaw):
+        '''Wheel-only debug controller for validating base waypoint tracking.
+
+        This intentionally ignores the turret/holonomic yaw row. The x/y PID
+        produces a desired world-frame velocity vector; the base turns toward
+        that vector and drives forward like a differential-drive robot while
+        the turret command is held at zero.
+        '''
+        r_w = self.hamr_config["r_wheel"]
+        a = self.hamr_config["a_wheel"]
+        xdot, ydot, _ = desired_velocity
+
+        speed = math.hypot(float(xdot), float(ydot))
+        if speed < 1e-6:
+            return np.array([0.0, 0.0, 0.0])
+
+        target_heading = math.atan2(float(ydot), float(xdot))
+        heading_error = wrap_angle(target_heading - yaw)
+        yaw_dot = max(
+            -self.yaw_dot_limit,
+            min(self.base_only_heading_kp * heading_error, self.yaw_dot_limit),
+        )
+
+        # Do not drive backward during this base-first debug test. If the target
+        # vector is mostly sideways/behind the base, rotate first, then advance.
+        v_fwd = speed * max(0.0, math.cos(heading_error))
+
+        omega_r = (v_fwd + a * yaw_dot) / r_w
+        omega_l = (v_fwd - a * yaw_dot) / r_w
+        return np.array([omega_r, omega_l, 0.0])
+
     def publish_joint_cmd(self, desired_velocity, yaw):
         right_wheel_omega, left_wheel_omega, turret_omega = Float64(), Float64(), Float64()
-        omegas = self.compute_velocities(desired_velocity, yaw)
+        if self.decouple_turret_yaw:
+            omegas = self.compute_base_only_velocities(desired_velocity, yaw)
+        else:
+            omegas = self.compute_velocities(desired_velocity, yaw)
         # self.get_logger().info(f"Computed omegas: {omegas}")
         right_cmd, left_cmd, turret_cmd = omegas
         if self.decouple_turret_yaw:
@@ -406,7 +449,7 @@ class HamrControlNode(Node):
             "I_yaw":("yaw", "I"),
             "D_yaw":("yaw", "D"),
         }
-        config_name_map = ("r_wheel", "a_wheel", "b_wheel", "control_rate_hz", "d_alpha")
+        config_name_map = ("r_wheel", "a_wheel", "b_wheel", "base_yaw_offset", "control_rate_hz", "d_alpha")
         for p in params:
             if p.name in pid_name_map:
                 group, term = pid_name_map[p.name]
@@ -418,6 +461,9 @@ class HamrControlNode(Node):
             elif p.name == "decouple_turret_yaw":
                 self.decouple_turret_yaw = bool(p.value)
                 self.get_logger().warn(f"decouple_turret_yaw changed to {self.decouple_turret_yaw}")
+            elif p.name == "base_only_heading_kp":
+                self.base_only_heading_kp = float(p.value)
+                self.get_logger().info(f"base_only_heading_kp changed to {self.base_only_heading_kp}")
 
 def main(args=None):
     rclpy.init(args=args)
